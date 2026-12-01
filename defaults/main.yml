@@ -59,3 +59,12 @@ ufw: {}
 ufw_common: {}
 ufw_group: {}
 ufw_host: {}
+
+# SSH guard: before changing anything, fail if the declared rules would
+# block the SSH connection Ansible uses to reach the host (read from
+# SSH_CONNECTION on the target). Skipped for hosts not reached over SSH.
+ufw_ssh_guard: true
+
+# Connection to check instead of SSH_CONNECTION, in the same format:
+# "client_ip client_port server_ip server_port". Empty: use SSH_CONNECTION.
+ufw_ssh_guard_connection: ""

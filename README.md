@@ -25,6 +25,7 @@ hand to `/etc/ufw/before.rules` are lost on every rebuild (see
 - [Rule order](#rule-order)
 - [Layering rules across the inventory](#layering-rules-across-the-inventory)
 - [How reconciliation works](#how-reconciliation-works)
+- [SSH guard](#ssh-guard)
 - [Caveats](#caveats)
 
 ## Features
@@ -38,6 +39,8 @@ hand to `/etc/ufw/before.rules` are lost on every rebuild (see
   restored.
 - Idempotent; a converged host reports no changes.
 - Check mode (`--check`) reports drift without modifying the host.
+- SSH guard: the role refuses a rule set that would block Ansible's own
+  SSH connection to the host.
 
 ## Requirements
 
@@ -148,7 +151,7 @@ for a complete example.
 
 ## Role variables
 
-All variables default to `{}`.
+The rule variables default to `{}`.
 
 | Variable     | Typical location            | Purpose                                                    |
 |--------------|-----------------------------|------------------------------------------------------------|
@@ -156,6 +159,13 @@ All variables default to `{}`.
 | `ufw_group`  | `group_vars/<group>.yml`    | Rules for an inventory group.                              |
 | `ufw_host`   | `host_vars/<host>.yml`      | Rules for a single host.                                   |
 | `ufw`        | anywhere                    | Complete rule set for the host; if non-empty, the three layers above are ignored. |
+
+[SSH guard](#ssh-guard) settings:
+
+| Variable                   | Default | Purpose                                                                 |
+|----------------------------|---------|-------------------------------------------------------------------------|
+| `ufw_ssh_guard`            | `true`  | Fail before changing UFW if the rules would block Ansible's SSH connection. |
+| `ufw_ssh_guard_connection` | `""`    | Connection to check instead of `SSH_CONNECTION`: `"client_ip client_port server_ip server_port"`. |
 
 Each variable is a dictionary keyed by a **service name**. The service
 name is only a label: it appears in task output and is appended to the
@@ -342,6 +352,43 @@ rules and enables UFW. Otherwise it makes no changes.
 In check mode the role reports whether a rebuild would happen; the host
 is not modified.
 
+## SSH guard
+
+Before anything is changed, and in check mode as well, the role verifies
+that the declared rules still allow the SSH connection Ansible is using.
+If they do not, it fails and leaves UFW as it is:
+
+```text
+The declared rules would block SSH from the Ansible controller (198.51.100.7)
+to port 22 on this host: no rule matches; default incoming policy is DROP.
+UFW was not changed. ...
+```
+
+How the check works:
+
+- The connection is read from `SSH_CONNECTION` on the target, so the
+  address is the one the host actually sees: behind NAT or a jump host,
+  that is the NAT or jump host address.
+- The rules are evaluated in the order they are applied, including
+  `insert`; the first matching rule decides. `allow` and `limit` keep
+  access, `deny` and `reject` block it. If no rule matches, the default
+  incoming policy from `/etc/default/ufw` applies.
+- `src`, `dest`, `port` (single ports, ranges and lists), `proto`,
+  `direction`, `interface`/`interface_in`, `route` and application
+  profiles (`name`) are taken into account.
+- When a field cannot be evaluated — `from_port` (the client port is not
+  fixed), or an interface that could not be determined — an `allow` rule
+  is not counted as allowing access, and a `deny` or `reject` rule is
+  counted as blocking it.
+
+The guard is skipped for hosts that are not reached over SSH (for
+example `ansible_connection: local` or `docker`). Disable it with
+`ufw_ssh_guard: false`.
+
+A `limit` rule passes the guard, but UFW blocks an address that opens six
+or more connections within 30 seconds. Keep SSH connection multiplexing
+(`ControlPersist`, on by default) enabled when the SSH rule uses `limit`.
+
 ## Caveats
 
 Read this section before running the role against production hosts.
@@ -355,8 +402,9 @@ Read this section before running the role against production hosts.
   unknown application profiles) are caught by the dry run, before the
   reset.
 - **Keep a rule for your SSH access.** The default incoming policy is
-  `deny`. If the declared rules do not allow SSH from the Ansible
-  controller, new SSH connections are blocked once UFW is enabled.
+  `deny`. The [SSH guard](#ssh-guard) refuses rules that block the
+  connection of the current run, but other admins, other controllers or
+  CI runners need rules of their own.
 - **`/etc/ufw/*.rules` are restored to package defaults** on every
   rebuild, so manual changes to `before.rules` and `after.rules` (for
   example NAT rules) are lost. `ufw reset` keeps the previous files as

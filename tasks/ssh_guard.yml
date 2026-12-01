@@ -1,0 +1,111 @@
+---
+# SSH guard. Included from tasks/main.yml before anything is changed.
+#
+# Fails the role if the declared rules would block the SSH connection
+# Ansible itself uses to reach the host: the connection is read from
+# SSH_CONNECTION on the target and evaluated against
+# `ufw_effective_rules` the way UFW does it (first matching rule wins,
+# otherwise the default incoming policy applies).
+#
+# Skipped when the host is not reached over SSH (local, docker, ...).
+
+# Read without privilege escalation: sudo drops SSH_CONNECTION from the
+# environment.
+- name: Read the SSH connection used by Ansible
+  ansible.builtin.command: printenv SSH_CONNECTION
+  become: false
+  register: ufw_ssh_env
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: ufw_ssh_guard_connection | default('') | length == 0
+
+- name: Determine the SSH connection to protect
+  ansible.builtin.set_fact:
+    ufw_ssh_connection: >-
+      {{ ufw_ssh_guard_connection | default('', true)
+         or (ufw_ssh_env.stdout | default('') | trim) }}
+
+- name: Skip SSH guard (host is not reached over SSH)
+  ansible.builtin.debug:
+    msg: SSH_CONNECTION is not set on this host; the SSH guard is skipped.
+  when: ufw_ssh_connection | length == 0
+
+- name: Check that the declared rules keep SSH access for Ansible
+  when: ufw_ssh_connection | length > 0
+  block:
+    - name: Find the interface the Ansible controller is reached through
+      ansible.builtin.command:
+        argv: [ip, -o, route, get, "{{ ufw_ssh_connection.split()[0] }}"]
+      register: ufw_ssh_route
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read the default UFW policies
+      ansible.builtin.slurp:
+        src: /etc/default/ufw
+      register: ufw_ssh_defaults
+      failed_when: false
+
+    # Unknown profiles are left out here; the dry run reports them.
+    - name: Read application profiles used by the rules
+      ansible.builtin.command:
+        argv: [ufw, app, info, "{{ item }}"]
+      loop: "{{ ufw_ssh_profile_names }}"
+      register: ufw_ssh_profiles
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      vars:
+        ufw_ssh_profile_names: >-
+          {{
+            ufw_effective_rules | dict2items | map(attribute='value')
+            | selectattr('name', 'defined') | map(attribute='name')
+            | flatten | map('string') | unique | list
+          }}
+
+    - name: Evaluate the declared rules for the SSH connection
+      ansible.builtin.set_fact:
+        ufw_ssh_verdict: >-
+          {{
+            ufw_effective_rules | ufw_ssh_verdict(
+              ufw_ssh_connection,
+              interface=(ufw_ssh_route.stdout | default('')
+                         | regex_search('\bdev (\S+)', '\1') | default([], true) | first | default('')),
+              profiles=ufw_ssh_profile_ports,
+              default_policy=ufw_ssh_input_policy
+            )
+          }}
+      vars:
+        ufw_ssh_input_policy: >-
+          {{
+            (ufw_ssh_defaults.content | default('') | b64decode)
+            | regex_search('^DEFAULT_INPUT_POLICY="?(\w+)"?', '\1', multiline=True)
+            | default([], true) | first | default('DROP')
+          }}
+        # {profile: output of `ufw app info`}
+        ufw_ssh_profile_ports: >-
+          {{
+            ufw_ssh_profiles.results | default([]) | selectattr('rc', 'defined')
+            | selectattr('rc', 'equalto', 0)
+            | items2dict(key_name='item', value_name='stdout')
+          }}
+
+    - name: Report SSH guard result
+      ansible.builtin.debug:
+        msg: >-
+          SSH from {{ ufw_ssh_connection.split()[0] }} to port
+          {{ ufw_ssh_connection.split()[3] }}: {{ ufw_ssh_verdict.reason }}
+
+    - name: Refuse rules that would lock Ansible out
+      ansible.builtin.assert:
+        that: ufw_ssh_verdict.allowed | bool
+        fail_msg: >-
+          The declared rules would block SSH from the Ansible controller
+          ({{ ufw_ssh_connection.split()[0] }}) to port
+          {{ ufw_ssh_connection.split()[3] }} on this host:
+          {{ ufw_ssh_verdict.reason }}. UFW was not changed. Add a rule
+          that allows this connection, or set ufw_ssh_guard: false to
+          skip this check.
+        quiet: true

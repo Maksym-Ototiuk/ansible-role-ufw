@@ -2,6 +2,8 @@
 # Reconcile UFW on the host with the declared rule set.
 #
 # 1. Merge the rule layers into `ufw_effective_rules`.
+#    Fail if those rules would block the SSH connection Ansible uses
+#    (tasks/ssh_guard.yml, disabled with `ufw_ssh_guard: false`).
 # 2. Detect drift without changing anything:
 #      - UFW is not enabled;
 #      - a declared rule is missing or differs (check-mode dry run);
@@ -64,6 +66,10 @@
             | map(attribute='value.comment') | flatten
             | map('string') | select('search', "'") | list
           }}
+
+    - name: Check that Ansible keeps SSH access
+      ansible.builtin.include_tasks: ssh_guard.yml
+      when: ufw_ssh_guard | bool
 
     - name: Check whether UFW is enabled
       community.general.ufw:
