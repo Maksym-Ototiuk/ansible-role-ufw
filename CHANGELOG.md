@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Connectivity check with automatic rollback. Before a rebuild the role
+  saves the UFW configuration; after the rebuild a watchdog on the host
+  enables UFW, and Ansible reconnects over a new connection. Without that
+  confirmation within `ufw_confirm_timeout` (7) seconds, the watchdog
+  restores the saved configuration after `ufw_watchdog_timeout` (10)
+  seconds. New variables: `ufw_watchdog_timeout`, `ufw_confirm_timeout`,
+  `ufw_recover_timeout`, `ufw_switch_confirm`, `ufw_run_dir`,
+  `ufw_watchdog_path`.
+
+### Removed
+
+- SSH guard and its variables `ufw_ssh_guard` and
+  `ufw_ssh_guard_connection`. The static analysis of the rules is replaced
+  by the connectivity check, which tests the real connection. Setting the
+  removed variables has no effect.
+
 ## [v1.1.0] - 2026-12-01
 
 ### Added

@@ -60,11 +60,19 @@ ufw_common: {}
 ufw_group: {}
 ufw_host: {}
 
-# SSH guard: before changing anything, fail if the declared rules would
-# block the SSH connection Ansible uses to reach the host (read from
-# SSH_CONNECTION on the target). Skipped for hosts not reached over SSH.
-ufw_ssh_guard: true
+# Connectivity check. After a rebuild, UFW is enabled by a watchdog on the
+# host and Ansible reconnects over a new connection. Without that
+# confirmation within ufw_confirm_timeout seconds, the watchdog restores
+# the previous UFW configuration after ufw_watchdog_timeout seconds.
+# Keep ufw_confirm_timeout a few seconds below ufw_watchdog_timeout.
+ufw_watchdog_timeout: 10
+ufw_confirm_timeout: 7
+# How long to wait for the host after a rollback before giving up.
+ufw_recover_timeout: 60
+# false: never confirm, so every rebuild is rolled back after the timeout
+# (to test the rollback).
+ufw_switch_confirm: true
 
-# Connection to check instead of SSH_CONNECTION, in the same format:
-# "client_ip client_port server_ip server_port". Empty: use SSH_CONNECTION.
-ufw_ssh_guard_connection: ""
+# Paths on the managed host.
+ufw_run_dir: /run/ufw-ansible
+ufw_watchdog_path: /usr/local/sbin/ufw-ansible-watchdog

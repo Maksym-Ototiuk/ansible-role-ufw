@@ -1,0 +1,72 @@
+---
+# Detect drift and rebuild UFW if needed. Included from tasks/main.yml
+# when rules are declared.
+
+- name: Validate rule comments
+  ansible.builtin.assert:
+    that: ufw_quoted_comments | length == 0
+    fail_msg: >-
+      Rule comments must not contain single quotes ('), the ufw module
+      cannot pass them to ufw: {{ ufw_quoted_comments | join(' | ') }}
+    quiet: true
+  vars:
+    ufw_quoted_comments: >-
+      {{
+        ufw_effective_rules | dict2items
+        | selectattr('value.comment', 'defined')
+        | map(attribute='value.comment') | flatten
+        | map('string') | select('search', "'") | list
+      }}
+
+- name: Check whether UFW is enabled
+  community.general.ufw:
+    state: enabled
+  check_mode: true
+  register: ufw_state_check
+
+- name: Check declared rules against the host (dry run)
+  ansible.builtin.include_tasks:
+    file: ufw_service.yml
+    apply:
+      check_mode: true
+  loop: "{{ ufw_effective_rules | dict2items }}"
+  loop_control:
+    loop_var: ufw_service
+    label: "{{ ufw_service.key }}"
+  vars:
+    ufw_dry_run: true
+
+- name: Read rules currently configured on the host
+  ansible.builtin.command: ufw show added
+  register: ufw_added
+  changed_when: false
+  check_mode: false
+
+- name: Count rules currently configured on the host
+  ansible.builtin.set_fact:
+    ufw_current_rule_count: "{{ ufw_added.stdout_lines | select('match', '^ufw ') | list | length }}"
+
+- name: Decide whether a reset is required
+  ansible.builtin.set_fact:
+    ufw_needs_reset: >-
+      {{
+        (ufw_state_check is changed)
+        or (ufw_rules_drift | bool)
+        or (ufw_current_rule_count | int != ufw_total_rule_count | int)
+      }}
+
+- name: Report reconciliation status
+  ansible.builtin.debug:
+    msg: >-
+      enabled={{ ufw_state_check is not changed }},
+      rule_drift={{ ufw_rules_drift | bool }},
+      rules_on_host={{ ufw_current_rule_count }},
+      rules_declared={{ ufw_total_rule_count }},
+      reset_required={{ ufw_needs_reset | bool }}
+
+# A one-item loop instead of `when`: see tasks/enable.yml.
+- name: Reset UFW and apply declared rules
+  ansible.builtin.include_tasks: reset.yml
+  loop: "{{ ['reset'] if ufw_needs_reset | bool else [] }}"
+  loop_control:
+    loop_var: ufw_reset_step

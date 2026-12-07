@@ -1,11 +1,35 @@
 ---
-# Rebuild the UFW rule set from scratch. Included from tasks/main.yml
-# only when drift was detected. In check mode every task below only
-# reports what it would change.
+# Rebuild the UFW rule set from scratch. Included from
+# tasks/reconcile.yml only when drift was detected. In check mode every
+# task below only reports what it would change.
 #
 # `ufw reset` disables the firewall and restores the *.rules files in
 # /etc/ufw to package defaults (the old files are kept as timestamped
-# backups). Traffic is not filtered until "Enable UFW" completes.
+# backups). Traffic is not filtered until UFW is enabled again, which
+# tasks/enable.yml does with a connectivity check: if Ansible cannot
+# reconnect, the configuration saved here is restored.
+
+- name: Name this rebuild
+  ansible.builtin.set_fact:
+    ufw_switch_token: "{{ now(utc=true, fmt='%Y%m%dT%H%M%S') }}"
+    ufw_switch_kept: true
+    # UFW state before the rebuild, restored by a rollback.
+    ufw_was_enabled: "{{ ufw_state_check is not changed }}"
+
+- name: Choose the working directory of this rebuild
+  ansible.builtin.set_fact:
+    ufw_switch_dir: "{{ ufw_run_dir }}/{{ ufw_switch_token }}"
+
+- name: Save the current UFW configuration
+  ansible.builtin.shell:
+    cmd: |
+      set -e
+      dir={{ (ufw_switch_dir ~ '/backup') | quote }}
+      mkdir -p "$dir"
+      chmod 0700 {{ ufw_run_dir | quote }} {{ ufw_switch_dir | quote }}
+      cp -a /etc/ufw/ufw.conf /etc/ufw/*.rules "$dir/"
+  changed_when: false
+  when: ufw_check_mode_probe is not skipped
 
 - name: Rebuild UFW rule set
   block:
@@ -20,9 +44,10 @@
         loop_var: ufw_service
         label: "{{ ufw_service.key }}"
 
-    - name: Enable UFW
+    - name: Enable UFW (check mode)
       community.general.ufw:
         state: enabled
+      when: ufw_check_mode_probe is skipped
 
   rescue:
     - name: Report failed rebuild
@@ -33,8 +58,17 @@
           UFW is DISABLED on this host until the role completes
           successfully. Fix the cause and run the role again.
 
+# A one-item loop instead of `when`: see tasks/enable.yml.
+- name: Enable UFW with a connectivity check
+  ansible.builtin.include_tasks: enable.yml
+  loop: "{{ ['enable'] if ufw_check_mode_probe is not skipped else [] }}"
+  loop_control:
+    loop_var: ufw_enable_step
+
 - name: Verify the rebuilt rule set
-  when: ufw_check_mode_probe is not skipped
+  when:
+    - ufw_check_mode_probe is not skipped
+    - ufw_switch_kept | bool
   block:
     - name: Read rules configured after the rebuild
       ansible.builtin.command: ufw show added

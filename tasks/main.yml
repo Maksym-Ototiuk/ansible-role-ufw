@@ -1,18 +1,31 @@
 ---
 # Reconcile UFW on the host with the declared rule set.
 #
-# 1. Merge the rule layers into `ufw_effective_rules`.
-#    Fail if those rules would block the SSH connection Ansible uses
-#    (tasks/ssh_guard.yml, disabled with `ufw_ssh_guard: false`).
+# Here: merge the rule layers into `ufw_effective_rules`. The rest is in
+# tasks/reconcile.yml:
+#
+# 1. Validate the rule comments.
 # 2. Detect drift without changing anything:
 #      - UFW is not enabled;
 #      - a declared rule is missing or differs (check-mode dry run);
 #      - the number of rules on the host differs from the number of
 #        declared rules (catches rules that were added outside Ansible).
-# 3. If any check reports drift: reset UFW, apply all declared rules,
-#    enable UFW (tasks/reset.yml).
+# 3. If any check reports drift: save the current configuration, reset
+#    UFW, apply all declared rules (tasks/reset.yml), then enable UFW and
+#    check that Ansible can still reconnect; if not, a watchdog on the host
+#    restores the saved configuration (tasks/enable.yml).
 #
 # An empty rule set is a no-op: UFW is left untouched.
+
+- name: Validate role parameters
+  ansible.builtin.assert:
+    that:
+      - ufw_confirm_timeout | int > 0
+      - ufw_confirm_timeout | int < ufw_watchdog_timeout | int
+    fail_msg: >-
+      ufw_confirm_timeout must be positive and below ufw_watchdog_timeout
+      (got {{ ufw_confirm_timeout }} and {{ ufw_watchdog_timeout }}).
+    quiet: true
 
 - name: Initialise reconciliation state
   ansible.builtin.set_fact:
@@ -48,75 +61,10 @@
       UFW is left unchanged.
   when: ufw_effective_rules | length == 0
 
+# A one-item loop instead of `when`: `meta: reset_connection` in
+# tasks/enable.yml warns about any condition on the tasks that include it.
 - name: Reconcile UFW with declared rules
-  when: ufw_effective_rules | length > 0
-  block:
-    - name: Validate rule comments
-      ansible.builtin.assert:
-        that: ufw_quoted_comments | length == 0
-        fail_msg: >-
-          Rule comments must not contain single quotes ('), the ufw module
-          cannot pass them to ufw: {{ ufw_quoted_comments | join(' | ') }}
-        quiet: true
-      vars:
-        ufw_quoted_comments: >-
-          {{
-            ufw_effective_rules | dict2items
-            | selectattr('value.comment', 'defined')
-            | map(attribute='value.comment') | flatten
-            | map('string') | select('search', "'") | list
-          }}
-
-    - name: Check that Ansible keeps SSH access
-      ansible.builtin.include_tasks: ssh_guard.yml
-      when: ufw_ssh_guard | bool
-
-    - name: Check whether UFW is enabled
-      community.general.ufw:
-        state: enabled
-      check_mode: true
-      register: ufw_state_check
-
-    - name: Check declared rules against the host (dry run)
-      ansible.builtin.include_tasks:
-        file: ufw_service.yml
-        apply:
-          check_mode: true
-      loop: "{{ ufw_effective_rules | dict2items }}"
-      loop_control:
-        loop_var: ufw_service
-        label: "{{ ufw_service.key }}"
-      vars:
-        ufw_dry_run: true
-
-    - name: Read rules currently configured on the host
-      ansible.builtin.command: ufw show added
-      register: ufw_added
-      changed_when: false
-      check_mode: false
-
-    - name: Count rules currently configured on the host
-      ansible.builtin.set_fact:
-        ufw_current_rule_count: "{{ ufw_added.stdout_lines | select('match', '^ufw ') | list | length }}"
-
-    - name: Decide whether a reset is required
-      ansible.builtin.set_fact:
-        ufw_needs_reset: >-
-          {{
-            (ufw_state_check is changed)
-            or (ufw_rules_drift | bool)
-            or (ufw_current_rule_count | int != ufw_total_rule_count | int)
-          }}
-
-    - name: Report reconciliation status
-      ansible.builtin.debug:
-        msg: >-
-          enabled={{ ufw_state_check is not changed }},
-          rule_drift={{ ufw_rules_drift | bool }},
-          rules_on_host={{ ufw_current_rule_count }},
-          rules_declared={{ ufw_total_rule_count }},
-          reset_required={{ ufw_needs_reset | bool }}
-
-    - name: Reset UFW and apply declared rules
-      ansible.builtin.include_tasks: reset.yml
-      when: ufw_needs_reset | bool
+  ansible.builtin.include_tasks: reconcile.yml
+  loop: "{{ ['reconcile'] if ufw_effective_rules | length > 0 else [] }}"
+  loop_control:
+    loop_var: ufw_reconcile_step

@@ -1,0 +1,197 @@
+---
+# Enable the rebuilt firewall with an automatic rollback if Ansible cannot
+# reconnect to the host. Included from tasks/reset.yml after the declared
+# rules were applied to the (disabled) firewall.
+#
+#   1. The watchdog (files/ufw-ansible-watchdog) is started detached on the
+#      host. It enables UFW and waits ufw_watchdog_timeout seconds for a
+#      confirmation file; without it, it restores the configuration saved
+#      before the rebuild.
+#   2. Ansible drops its connection and opens a new one, which has to pass
+#      the new rules (an existing connection would pass as established).
+#   3. On success Ansible creates the confirmation file.
+#
+# `meta: reset_connection` warns if this task or any task that includes it
+# has a `when` (conditions are inherited). The includes on the way here
+# therefore use a loop of zero or one item instead of `when`.
+
+- name: Enable UFW under the watchdog
+  block:
+    - name: Install the watchdog
+      ansible.builtin.copy:
+        src: ufw-ansible-watchdog
+        dest: "{{ ufw_watchdog_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write the enable and rollback steps
+      ansible.builtin.copy:
+        dest: "{{ ufw_switch_dir }}/{{ item.name }}"
+        content: "{{ item.content }}"
+        owner: root
+        group: root
+        mode: "0600"
+      loop:
+        - name: switch.sh
+          content: |
+            ufw --force enable
+        - name: rollback.sh
+          content: |
+            set -e
+            cp -a {{ (ufw_switch_dir ~ '/backup/.') | quote }} /etc/ufw/
+            {% if ufw_was_enabled | bool %}
+            ufw reload
+            {% else %}
+            ufw --force disable
+            {% endif %}
+      loop_control:
+        label: "{{ item.name }}"
+
+    # systemd-run keeps the watchdog out of the SSH session, so it survives
+    # the end of the connection; setsid is the fallback without systemd.
+    - name: Enable UFW
+      ansible.builtin.shell:
+        cmd: |
+          dir={{ ufw_switch_dir | quote }}
+          if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+            systemd-run --quiet --collect --unit {{ ('ufw-ansible-watchdog-' ~ ufw_switch_token) | quote }} \
+              {{ ufw_watchdog_path | quote }} "$dir" {{ ufw_watchdog_timeout | int }}
+          else
+            setsid nohup {{ ufw_watchdog_path | quote }} "$dir" {{ ufw_watchdog_timeout | int }} \
+              </dev/null >/dev/null 2>&1 &
+          fi
+          i=0
+          while [ ! -s "$dir/status" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+          cat "$dir/status" 2>/dev/null || echo not-started
+          cat "$dir/switch.log" 2>/dev/null || true
+      register: ufw_enable_start
+      changed_when: true
+      failed_when: false
+      # The switch can cut the connection this task runs on (for example a
+      # connection the new rules no longer accept). The watchdog runs on
+      # regardless; the reconnect below tells whether the host is reachable.
+      ignore_unreachable: true
+
+    - name: Check that the watchdog started
+      ansible.builtin.assert:
+        that: ufw_enable_start is unreachable or ufw_enable_start.stdout_lines[0] | default('') == 'switched'
+        fail_msg: "The watchdog did not switch: {{ ufw_enable_start.stdout | default('') }}"
+        quiet: true
+
+    - name: Drop the connection to the host
+      ansible.builtin.meta: reset_connection
+
+    - name: Reconnect to the host through the new rules
+      ansible.builtin.wait_for_connection:
+        delay: 0
+        sleep: 1
+        timeout: "{{ ufw_confirm_timeout | int }}"
+
+    - name: Confirm the new rules
+      ansible.builtin.file:
+        path: "{{ ufw_switch_dir }}/confirm"
+        state: touch
+        mode: "0600"
+      when: ufw_switch_confirm | bool
+
+    - name: Wait for the watchdog to finish
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          i=0
+          while [ "$i" -lt {{ (ufw_watchdog_timeout | int + 30) * 5 }} ]; do
+            s=$(cat {{ (ufw_switch_dir ~ '/status') | quote }} 2>/dev/null)
+            case "$s" in switch-failed|confirmed|rolled-back|rollback-failed) break ;; esac
+            sleep 0.2
+            i=$((i + 1))
+          done
+          echo "$s"
+        executable: /bin/bash
+      register: ufw_switch_result
+      changed_when: false
+
+    - name: Check the result
+      ansible.builtin.assert:
+        that: ufw_switch_result.stdout == ('confirmed' if ufw_switch_confirm | bool else 'rolled-back')
+        fail_msg: "The watchdog reported: {{ ufw_switch_result.stdout | default('nothing') }}"
+        quiet: true
+
+    - name: Record whether the new rules were kept
+      ansible.builtin.set_fact:
+        ufw_switch_kept: "{{ ufw_switch_result.stdout == 'confirmed' }}"
+
+    - name: Report the trial
+      ansible.builtin.debug:
+        msg: >-
+          ufw_switch_confirm is false: the previous UFW configuration was
+          restored after {{ ufw_watchdog_timeout }} seconds, as requested.
+      when: not (ufw_switch_confirm | bool)
+
+    - name: Remove the working files of this rebuild
+      ansible.builtin.file:
+        path: "{{ ufw_switch_dir }}"
+        state: absent
+
+  rescue:
+    - name: Wait for the host after the rollback
+      ansible.builtin.wait_for_connection:
+        delay: 0
+        sleep: 2
+        timeout: "{{ ufw_recover_timeout | int }}"
+      register: ufw_recover
+      ignore_errors: true
+
+    - name: Read the watchdog result
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          i=0
+          while [ "$i" -lt {{ (ufw_watchdog_timeout | int + 30) * 5 }} ]; do
+            s=$(cat {{ (ufw_switch_dir ~ '/status') | quote }} 2>/dev/null)
+            case "$s" in switch-failed|confirmed|rolled-back|rollback-failed) break ;; esac
+            sleep 0.2
+            i=$((i + 1))
+          done
+          echo "${s:-unknown}"
+          cat {{ (ufw_switch_dir ~ '/switch.log') | quote }} {{ (ufw_switch_dir ~ '/rollback.log') | quote }} 2>/dev/null || true
+        executable: /bin/bash
+      register: ufw_watchdog_result
+      changed_when: false
+      failed_when: false
+      when: ufw_recover is succeeded
+
+    - name: Report the failure
+      ansible.builtin.fail:
+        msg: "{{ ufw_failure_msg | regex_replace(' +', ' ') | trim }}"
+      vars:
+        ufw_failure_msg: >-
+          {% set status = ufw_watchdog_result.stdout_lines[0] | default('unknown') if ufw_recover is succeeded else 'unknown' %}
+          {% set log = ufw_watchdog_result.stdout_lines[1:] | default([]) | join(' / ') %}
+          {% if ufw_recover is failed %}
+          Enabling the rebuilt UFW rules failed and the host is still
+          unreachable {{ ufw_recover_timeout }} seconds later. The watchdog
+          should have restored the previous rules after
+          {{ ufw_watchdog_timeout }} seconds; check the host from its console.
+          {% elif status == 'rolled-back' %}
+          The rebuilt UFW rules were ROLLED BACK: Ansible could not open a new
+          connection to the host through them within
+          {{ ufw_confirm_timeout }} seconds.
+          {% if ufw_was_enabled | bool %}
+          The previous UFW rules are active again.
+          {% else %}
+          UFW was disabled before the run and is disabled again.
+          {% endif %}
+          {% elif status == 'switch-failed' %}
+          UFW could not be enabled and is DISABLED; the declared rules are
+          configured. Fix the cause and run the role again. Log: {{ log }}
+          {% elif status == 'rollback-failed' %}
+          Enabling the rebuilt UFW rules failed and the ROLLBACK FAILED; check
+          the host. The previous configuration is saved in
+          {{ ufw_switch_dir }}/backup. Log: {{ log }}
+          {% else %}
+          Enabling the rebuilt UFW rules failed
+          (task: {{ ansible_failed_task.name | default('unknown') }}:
+          {{ ansible_failed_result.msg | default('') | trim }}).
+          Watchdog result: {{ status }}. Log: {{ log }}
+          {% endif %}

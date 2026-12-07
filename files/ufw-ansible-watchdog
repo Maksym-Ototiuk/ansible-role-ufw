@@ -1,0 +1,50 @@
+#!/bin/sh
+# ufw-ansible-watchdog DIR TIMEOUT
+#
+# Installed by the Ansible role ufw. Enables the rebuilt firewall with an
+# automatic rollback:
+#
+#   1. runs DIR/switch.sh (enables UFW);
+#   2. waits up to TIMEOUT seconds for the file DIR/confirm, which Ansible
+#      creates once it has reconnected to the host over a new connection;
+#   3. without confirmation, runs DIR/rollback.sh (restores the previous
+#      UFW configuration).
+#
+# Progress is written to DIR/status, one word:
+#   switched, switch-failed, confirmed, rolled-back, rollback-failed
+#
+# The watchdog runs detached from the Ansible connection, so the rollback
+# happens even if the new rules cut that connection.
+
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+dir=$1
+timeout=$2
+
+status() {
+	printf '%s\n' "$1" > "$dir/status.tmp" && mv -f "$dir/status.tmp" "$dir/status"
+}
+
+if ! sh "$dir/switch.sh" > "$dir/switch.log" 2>&1; then
+	status switch-failed
+	exit 1
+fi
+status switched
+
+ticks=$((timeout * 5))
+while [ "$ticks" -gt 0 ]; do
+	if [ -e "$dir/confirm" ]; then
+		status confirmed
+		exit 0
+	fi
+	sleep 0.2
+	ticks=$((ticks - 1))
+done
+
+if sh "$dir/rollback.sh" > "$dir/rollback.log" 2>&1; then
+	status rolled-back
+else
+	status rollback-failed
+fi
